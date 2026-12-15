@@ -136,18 +136,22 @@ int pt_vsa100_texture_access(PtVsa100 *v, uint32_t off, unsigned n, int wr, uint
              dim = (u->lod & (1u << 30)) ? 10 : 8;
     unsigned lane = ((u->lod >> 25 & 1) ? 3 : 0) ^ ((u->lod >> 26 & 1) ? 2 : 0);
     unsigned fmt = u->mode >> 8 & 15;
-    if (tile && (u->mode >> 31) && (fmt == 0 || fmt > 3))
+    if (tile && (u->mode >> 31) && fmt > 3)
         return pt_vsa100_reject(v, PT_VSA_TEXTURE, off, wr);
-    uint32_t address[4];
+    /* Linear: texels packed from LOD 0 on (section 20.2, lod_offset), which for a large map lies below texBaseAddr,
+     * the 256-wide level there (p.234). 3dfx's driver downloads a 512x512 map with tbig through the 64 MiB port at
+     * 0xa00000 - LOD 2 past 8 MiB of LOD 0 and 2 MiB of LOD 1 - which landed 10 MiB above the texels the units read,
+     * and the stale texels there were drawn. */
+    uint32_t origin = tile ? 0 : level_at(u, 0, 1).base, address[4];
     for (unsigned i = 0; i < n; i++) {
         uint32_t d = (delta + i) ^ lane;
         if (!tile)
-            address[i] = (base_address(u, 0) + d) & 0x3ffffff;
+            address[i] = (origin + d) & 0x3ffffff;
         else {
             unsigned x = d & ((1u << (dim + lg)) - 1), y = (d >> (dim + lg)) & ((1u << dim) - 1),
                      l = d >> (2 * dim + lg) & 15;
             if (u->mode >> 31) {
-                unsigned xbits = dim + (fmt == 1 ? 1 : 2), ybits = dim - 2;
+                unsigned xbits = dim + (fmt <= 1 ? 1 : 2), ybits = dim - 2; /* FXT1 and DXT1: 4 bits a texel */
                 x = d & ((1u << xbits) - 1);
                 y = (d >> xbits) & ((1u << ybits) - 1);
                 l = (d >> (xbits + ybits)) & 15;
@@ -159,10 +163,18 @@ int pt_vsa100_texture_access(PtVsa100 *v, uint32_t off, unsigned n, int wr, uint
         if (address[i] >= PT_VSA_RAM)
             return pt_vsa100_reject(v, PT_VSA_TEXTURE, off, wr);
     }
-    for (unsigned i = 0; i < n; i++) {
-        pt_vsa100_gpu_touch_for(v, address[i], 1, PT_VSA_FLUSH_TEXTURE); /* texels or pixels of the batch */
+    /* texels or pixels of the batch: the bytes of a write, together where they are one run (checked byte by byte,
+     * large texture downloads spent a fifth of the FIFO thread here), before any of them is written */
+    uint32_t lo = address[0], hi = address[0];
+    for (unsigned i = 1; i < n; i++)
+        lo = address[i] < lo ? address[i] : lo, hi = address[i] > hi ? address[i] : hi;
+    if (hi - lo + 1 == n)
+        pt_vsa100_gpu_touch_for(v, lo, n, PT_VSA_FLUSH_TEXTURE);
+    else
+        for (unsigned i = 0; i < n; i++)
+            pt_vsa100_gpu_touch_for(v, address[i], 1, PT_VSA_FLUSH_TEXTURE);
+    for (unsigned i = 0; i < n; i++)
         v->ram[address[i]] = (uint8_t)(*p >> (8 * i));
-    }
     return PT_VSA_OK;
 }
 /* The registers of the units a state samples, as the samplers of pt_vsa100_pipe.h read them. The pipeline asks for
